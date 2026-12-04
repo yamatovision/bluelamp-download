@@ -26,8 +26,9 @@
 set -u
 
 # GA release が持つべきアセット（この 3 点ちょうど。欠けても余っても不合格）。
-WANT_EXE='BlueLampSetup.exe'
-WANT_DMG='BlueLampSetup.dmg'
+# 名前は版の表（brand.sh が $GITHUB_ENV に出す BL_SETUP_EXE / BL_SETUP_DMG）から取る。無ければ BlueLamp 版（n=6105）。
+WANT_EXE=${BL_SETUP_EXE:-BlueLampSetup.exe}
+WANT_DMG=${BL_SETUP_DMG:-BlueLampSetup.dmg}
 WANT_SUMS='SHA256SUMS.txt'
 
 assets=${1-}

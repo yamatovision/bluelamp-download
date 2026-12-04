@@ -50,6 +50,27 @@ on:
         description: 'pre-release を作らず、ビルド・署名・公証・staple・検証だけ行う（installer 側 §M12 条件 3 の試走）'
         type: boolean
         default: false
+  # 箱 n=6105: BizBoost 版（mikoto-co-jp/bizboost-download）はこのファイルを uses で呼ぶだけ。
+  #   版で違う値は .github/scripts/brand.sh の表だけが持つ。秘密は呼ぶ側のリポに置いたまま明示で渡す。
+  workflow_call:
+    inputs:
+      brand:
+        description: '版（bluelamp|bizboost）。出す先のリポとの組は brand.sh が固定する'
+        type: string
+        required: true
+      dry_run:
+        description: 'pre-release を作らず、ビルド・署名・公証・staple・検証だけ行う'
+        type: boolean
+        default: false
+    secrets:
+      INSTALLER_DEPLOY_KEY:
+        required: true
+      APPLE_CERTIFICATE:
+        required: true
+      APPLE_CERTIFICATE_PASSWORD:
+        required: true
+      APPLE_API_KEY_P8:
+        required: true
 
 permissions:
   contents: write   # pre-release の作成にだけ使う。id-token は要らない（あれは Windows の GCP 署名用）
@@ -58,8 +79,50 @@ concurrency:
   group: release-macos
   cancel-in-progress: false
 
+env:
+  # 直に dispatch で走るときは inputs.brand が無い＝BlueLamp 版（n=6105）
+  BL_BRAND_INPUT: ${{ inputs.brand || 'bluelamp' }}
+  # 判定器はこのリポ（bluelamp-download）の物だけを使う。BizBoost から呼ばれたときは main。
+  BL_SELF_REPO: yamatovision/bluelamp-download
+  BL_SELF_REF: ${{ github.repository == 'yamatovision/bluelamp-download' && github.sha || 'main' }}
+
 jobs:
+  # 版の表と秘密の在る無しを、Apple と installer に触る前に測る（欠けていたら名前を出して赤で落ちる・n=6105）。
+  # KEYCHAIN_PASSWORD は秘密に置かず job の中で使い捨ての乱数を作る（一時 keychain ごと job の最後に消える）。
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repo (判定器の取得)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.BL_SELF_REPO }}
+          ref: ${{ env.BL_SELF_REF }}
+      - name: 判定器の単体テスト（版の表・secret の在不在）
+        run: |
+          sh .github/scripts/tests/brand.tests.sh
+          sh .github/scripts/tests/assert-secrets-present.tests.sh
+      - name: 版の表を読む（出す先のリポとの組を固定）
+        run: |
+          if ! out=$(sh .github/scripts/brand.sh "$BL_BRAND_INPUT" "$GITHUB_REPOSITORY"); then
+            echo "::error::$out"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+      - name: Required secrets are present
+        env:
+          INSTALLER_DEPLOY_KEY: ${{ secrets.INSTALLER_DEPLOY_KEY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if ! reason=$(sh .github/scripts/assert-secrets-present.sh INSTALLER_DEPLOY_KEY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_P8); then
+            echo "::error::$reason（$GITHUB_REPOSITORY の repository secret）"
+            exit 1
+          fi
+          echo "$reason"
+
   release-macos:
+    needs: preflight
     runs-on: macos-latest
     steps:
       # 🚨 installer を先に root へ、このリポを後から _selfrepo へ。
@@ -74,11 +137,31 @@ jobs:
       - name: Checkout this repo (判定器の取得のみ)
         uses: actions/checkout@v4
         with:
+          repository: ${{ env.BL_SELF_REPO }}
+          ref: ${{ env.BL_SELF_REF }}
           path: _selfrepo
 
       # 判定器が壊れていたら Apple に触る前にここで落とす（fail fast）。
       - name: 判定器の単体テスト
-        run: sh _selfrepo/.github/scripts/tests/release-verdict.tests.sh
+        run: |
+          sh _selfrepo/.github/scripts/tests/release-verdict.tests.sh
+          sh _selfrepo/.github/scripts/tests/brand.tests.sh
+
+      - name: 版の表を読む（.github/scripts/brand.sh）
+        run: |
+          if ! out=$(sh _selfrepo/.github/scripts/brand.sh "$BL_BRAND_INPUT" "$GITHUB_REPOSITORY"); then
+            echo "::error::$out"
+            exit 1
+          fi
+          printf '%s\n' "$out" | tee -a "$GITHUB_ENV"
+
+      - name: 一時 keychain のパスワードを使い捨てで作る
+        run: |
+          set -euo pipefail
+          pw=$(openssl rand -base64 32)
+          [ -n "$pw" ] || { echo '::error::openssl rand が空を返した'; exit 1; }
+          echo "::add-mask::$pw"
+          echo "KEYCHAIN_PASSWORD=$pw" >> "$GITHUB_ENV"
 
       # 🚨 PR #2 が run 33308043796 で踏んだ罠: ジョブごとに main を自分の実行時刻で引くと、
       #    check は de3d812、windows build は 0ae7e11 を掴み、**タグが指す commit と中身の出所が
@@ -118,7 +201,6 @@ jobs:
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
           # 公証は App Store Connect の API 鍵（チーム 6X8QVF7RM5）。鍵 ID と Issuer は公開値で、秘密は p8 だけ。
           # 2026-11-12（n=4746）に Apple ID＋App 用パスワードが 401 で落ちたので替えた（帳簿 36129 と同じ解き方）。
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
@@ -130,7 +212,6 @@ jobs:
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
           set -euo pipefail
           keychain="$RUNNER_TEMP/bl-signing.keychain-db"
@@ -172,12 +253,11 @@ jobs:
       # 📌 PR #2 ではこの罠が `build.needs: [check, build-macos]` のガードを空振りさせた。
       #    本 workflow は publish が **同じジョブの後段ステップ**なので、ここが落ちれば
       #    publish には到達しない＝ジョブ間 needs ガードへの依存そのものが無い。
-      - name: Build / sign / notarize / staple BlueLampSetup.dmg
+      - name: Build / sign / notarize / staple Setup.dmg（版は brand.sh）
         env:
           BL_MACOS_NOTARIZATION: '1'
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
           # 公証は App Store Connect の API 鍵（チーム 6X8QVF7RM5）。鍵 ID と Issuer は公開値で、秘密は p8 だけ。
           # 2026-11-12（n=4746）に Apple ID＋App 用パスワードが 401 で落ちたので替えた（帳簿 36129 と同じ解き方）。
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
@@ -186,7 +266,7 @@ jobs:
         run: |
           set -uo pipefail
           status=0
-          build/build-mac.sh > "$RUNNER_TEMP/build-mac.log" 2>&1 || status=$?
+          build/build-mac.sh --brand "$BL_BRAND" > "$RUNNER_TEMP/build-mac.log" 2>&1 || status=$?
           cat "$RUNNER_TEMP/build-mac.log"
           exit "$status"
 
@@ -207,24 +287,24 @@ jobs:
         run: |
           set -euo pipefail
           cd Output
-          if [ ! -s BlueLampSetup.dmg ]; then
-            echo '::error::BlueLampSetup.dmg が無いか 0 バイト（署名・公証が通っていない）'
+          if [ ! -s "$BL_SETUP_DMG" ]; then
+            echo "::error::${BL_SETUP_DMG} が無いか 0 バイト（署名・公証が通っていない）"
             exit 1
           fi
           # この SHA256SUMS.txt は **.dmg だけ** を対象とする（exe は windows の GA release 側にある）
-          shasum -a 256 BlueLampSetup.dmg > SHA256SUMS.txt
+          shasum -a 256 "$BL_SETUP_DMG" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       # dmg の置き場は 1 つ: 本番の撃ちは下の pre-release（mac-<sha7>）だけが持つ（build-release もそこから取る）。
       # artifact は dry_run（release を作らない）ときの唯一の出力としてだけ残す（n=5426: 本番の撃ちで
       # 写しを artifact にも上げていたため、口座の artifact の保存枠が埋まった日に release が作れなくなった）。
-      - name: Upload BlueLampSetup.dmg（dry_run のときだけ）
+      - name: Upload Setup.dmg（dry_run のときだけ）
         if: ${{ inputs.dry_run == true }}
         uses: actions/upload-artifact@v4
         with:
           name: macos-dmg
           path: |
-            Output/BlueLampSetup.dmg
+            Output/${{ env.BL_SETUP_DMG }}
             Output/SHA256SUMS.txt
           retention-days: 7
           # 既定は warn。dmg が無いときに警告だけ出して緑で通り抜けるのを塞ぐ（§M12 条件 2 と同じ趣旨）。
@@ -254,16 +334,16 @@ jobs:
           # 生の複数行文字列を書くとインデントが割れる）。
           notes="$RUNNER_TEMP/release-notes.md"
           cat > "$notes" <<NOTES
-          bluelamp-installer main @ ${BL_INSTALLER_SHA} からの署名・公証・staple 済みビルド（板 #529 便B-2a・run ${GITHUB_RUN_ID}）。
+          インストーラーのソース main @ ${BL_INSTALLER_SHA} からの署名・公証・staple 済みビルド（板 #529 便B-2a・run ${GITHUB_RUN_ID}）。
 
           ⚠️ **これは pre-release であって GA ではない。** GA 昇格（\`--latest\` への flip）は主君の号令＋CTO 手番（板 #529 停止予定点②）。
-          ⚠️ **恒久 URL \`releases/latest/download/BlueLampSetup.dmg\` はこの状態では解決しない**（installer 側 §M9 は GA 昇格まで未達）。昇格時に CTO が同一タグ 3 アセット（§M12）へ切り替える必要がある。
-          ⚠️ この SHA256SUMS.txt は **.dmg のみ**を対象とする（BlueLampSetup.exe は windows 側の release にある）。
+          ⚠️ **恒久 URL \`releases/latest/download/${BL_SETUP_DMG}\` はこの状態では解決しない**（installer 側 §M9 は GA 昇格まで未達）。昇格時に CTO が同一タグ 3 アセット（§M12）へ切り替える必要がある。
+          ⚠️ この SHA256SUMS.txt は **.dmg のみ**を対象とする（${BL_SETUP_EXE} は windows 側の release にある）。
           NOTES
-          gh release create "$tag" Output/BlueLampSetup.dmg Output/SHA256SUMS.txt \
+          gh release create "$tag" "Output/$BL_SETUP_DMG" Output/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
             --prerelease \
-            --title "【mac 専用・pre-release・GA しない】BlueLampSetup.dmg ($tag)" \
+            --title "【mac 専用・pre-release・GA しない】${BL_SETUP_DMG} ($tag)" \
             --notes-file "$notes"
 
       # 条件 1 の実証。「触っていない」を宣言でなく実測で示す。
@@ -293,7 +373,7 @@ jobs:
 
           judge bl_verdict_ga_untouched "$BL_GA_TAG_BEFORE" "$after"
           judge bl_verdict_prerelease "$pre" "$draft"
-          judge bl_verdict_release_assets "$names" BlueLampSetup.dmg SHA256SUMS.txt
+          judge bl_verdict_release_assets "$names" "$BL_SETUP_DMG" SHA256SUMS.txt
           judge bl_verdict_tag_prefix "$tag"
 
           {
@@ -318,12 +398,12 @@ jobs:
         run: |
           set -euo pipefail
           ls -l Output
-          for want in BlueLampSetup.dmg SHA256SUMS.txt; do
+          for want in "$BL_SETUP_DMG" SHA256SUMS.txt; do
             [ -s "Output/$want" ] || { echo "::error::Output/$want が無いか 0 バイト"; exit 1; }
           done
           {
             printf '### dry-run\n\n'
-            printf 'BlueLampSetup.dmg と SHA256SUMS.txt が揃っている。**release は作っていない**（タグ予定名 `%s`）。\n' "$BL_TAG"
+            printf '%s と SHA256SUMS.txt が揃っている。**release は作っていない**（タグ予定名 `%s`）。\n' "$BL_SETUP_DMG" "$BL_TAG"
           } >> "$GITHUB_STEP_SUMMARY"
 
       # voicelamp には cleanup が無い（使い捨てランナー前提）。self-hosted へ移したときに

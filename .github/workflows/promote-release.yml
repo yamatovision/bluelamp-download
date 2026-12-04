@@ -26,6 +26,18 @@ on:
         type: choice
         options: [github, bl-ephemeral-win]
         default: github
+  # 箱 n=6105: BizBoost 版（mikoto-co-jp/bizboost-download）はこのファイルを uses で呼ぶだけ。
+  #   呼ぶ側も workflow_dispatch だけで起動すること（下の「昇格は人の dispatch からだけ」で落とす）。
+  workflow_call:
+    inputs:
+      tag:
+        description: '昇格させる pre-release のタグ（build-<sha7>）'
+        required: true
+        type: string
+      brand:
+        description: '版（bluelamp|bizboost）。出す先のリポとの組は brand.sh が固定する'
+        type: string
+        required: true
 
 permissions:
   contents: write
@@ -44,15 +56,38 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
+      BL_BRAND_INPUT: ${{ inputs.brand || 'bluelamp' }}
     steps:
       - name: Checkout this repo（判定器）
         uses: actions/checkout@v4
+        with:
+          # BizBoost から呼ばれたときも判定器はこのリポの main の物（n=6105）
+          repository: yamatovision/bluelamp-download
+          ref: ${{ github.repository == 'yamatovision/bluelamp-download' && github.sha || 'main' }}
+
+      # 🔒 GA を作る経路は人の dispatch 1 本だけ。呼ぶ側（BizBoost）が schedule・push で呼んでも落とす。
+      #    reusable workflow の中の github.event_name は呼んだ側の起動の種類。
+      - name: 昇格は人の dispatch からだけ
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
+            echo "::error::promote は workflow_dispatch からだけ（起動の種類: $GITHUB_EVENT_NAME）"
+            exit 1
+          fi
 
       - name: 判定器の単体テスト
         run: |
           sh .github/scripts/tests/assert-promotable.tests.sh
           sh .github/scripts/tests/assert-release-assets.tests.sh
           sh .github/scripts/tests/workflow-guards.tests.sh
+          sh .github/scripts/tests/brand.tests.sh
+
+      - name: 版の表を読む（.github/scripts/brand.sh）
+        run: |
+          if ! out=$(sh .github/scripts/brand.sh "$BL_BRAND_INPUT" "$GITHUB_REPOSITORY"); then
+            echo "::error::$out"
+            exit 1
+          fi
+          printf '%s\n' "$out" | tee -a "$GITHUB_ENV"
 
       - name: 昇格してよいかを測る（形・pre-release であること）
         run: |
@@ -70,7 +105,7 @@ jobs:
           set -eu
           mkdir -p dl
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dl \
-            --pattern BlueLampSetup.exe --pattern BlueLampSetup.dmg --pattern SHA256SUMS.txt
+            --pattern "$BL_SETUP_EXE" --pattern "$BL_SETUP_DMG" --pattern SHA256SUMS.txt
           names=$(cd dl && ls -1)
           sums=$(cat dl/SHA256SUMS.txt)
           if ! reason=$(sh .github/scripts/assert-release-assets.sh "$names" "$sums"); then

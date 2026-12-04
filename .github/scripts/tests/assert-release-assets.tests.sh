@@ -112,5 +112,17 @@ ng '両方空なら落ちる'                  '' ''
 ng '引数なしは落ちる'
 ng '引数 1 つは落ちる'                 "$three"
 
+# --- 版の表（BL_SETUP_EXE / BL_SETUP_DMG）で名前が替わる（n=6105） ------------
+bb_three='BizBoostSetup.exe
+BizBoostSetup.dmg
+SHA256SUMS.txt'
+bb_sums="$H_EXE  BizBoostSetup.exe
+$H_DMG  BizBoostSetup.dmg"
+export BL_SETUP_EXE=BizBoostSetup.exe BL_SETUP_DMG=BizBoostSetup.dmg
+ok 'BizBoost の名前で揃えば通る'          "$bb_three" "$bb_sums"
+ng 'BizBoost の表で BlueLamp の名前は落ちる' "$three" "$sums2"
+unset BL_SETUP_EXE BL_SETUP_DMG
+ng '表が無ければ BlueLamp の名前＝BizBoost の名前は落ちる' "$bb_three" "$bb_sums"
+
 printf '\nassert-release-assets: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

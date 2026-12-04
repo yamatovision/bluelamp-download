@@ -53,6 +53,23 @@ on:
         default: github
   schedule:
     - cron: '17 21 * * *'
+  # 箱 n=6105: BizBoost 版（mikoto-co-jp/bizboost-download）はこのファイルを uses で呼ぶだけ（写しを持たない）。
+  #   版で違う値は .github/scripts/brand.sh の表だけが持つ。秘密は呼ぶ側のリポに置いたまま明示で渡す
+  #   （secrets: inherit は org を越えない）。ジョブは呼んだリポの文脈（$GITHUB_REPOSITORY・github.token・
+  #   その repo の Workload Identity）で走る＝出す先は呼んだリポの releases。
+  workflow_call:
+    inputs:
+      brand:
+        description: '版（bluelamp|bizboost）。出す先のリポとの組は brand.sh が固定する'
+        type: string
+        required: true
+    secrets:
+      INSTALLER_DEPLOY_KEY:
+        required: true
+      GCP_WORKLOAD_IDENTITY_PROVIDER:
+        required: true
+      GCP_SIGNING_SERVICE_ACCOUNT:
+        required: true
 
 permissions:
   contents: write
@@ -63,13 +80,51 @@ env:
   # 🚨 **この数値の正本はここ 1 箇所**（CTO 裁定 2026-09-10・案 A3 で 30 日）。判定器
   #    .github/scripts/assert-dmg-freshness.sh には埋めていないので、変えるならここだけ直す。
   BL_MAC_DMG_MAX_AGE_DAYS: '30'
+  # 直に dispatch／schedule で走るときは inputs.brand が無い＝BlueLamp 版（n=6105）
+  BL_BRAND_INPUT: ${{ inputs.brand || 'bluelamp' }}
+  # 判定器と証明書チェーンはこのリポ（bluelamp-download）の物だけを使う。BizBoost から呼ばれたときは main。
+  BL_SELF_REPO: yamatovision/bluelamp-download
+  BL_SELF_REF: ${{ github.repository == 'yamatovision/bluelamp-download' && github.sha || 'main' }}
 
 concurrency:
   group: build-release
   cancel-in-progress: false
 
 jobs:
+  # 版の表と秘密の在る無しを、installer に触る前に測る（欠けていたら名前を出して赤で落ちる・n=6105）。
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repo (判定器の取得)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.BL_SELF_REPO }}
+          ref: ${{ env.BL_SELF_REF }}
+      - name: 判定器の単体テスト（版の表・secret の在不在）
+        run: |
+          sh .github/scripts/tests/brand.tests.sh
+          sh .github/scripts/tests/assert-secrets-present.tests.sh
+      - name: 版の表を読む（出す先のリポとの組を固定）
+        run: |
+          if ! out=$(sh .github/scripts/brand.sh "$BL_BRAND_INPUT" "$GITHUB_REPOSITORY"); then
+            echo "::error::$out"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+      - name: Required secrets are present
+        env:
+          INSTALLER_DEPLOY_KEY: ${{ secrets.INSTALLER_DEPLOY_KEY }}
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SIGNING_SERVICE_ACCOUNT: ${{ secrets.GCP_SIGNING_SERVICE_ACCOUNT }}
+        run: |
+          if ! reason=$(sh .github/scripts/assert-secrets-present.sh INSTALLER_DEPLOY_KEY GCP_WORKLOAD_IDENTITY_PROVIDER GCP_SIGNING_SERVICE_ACCOUNT); then
+            echo "::error::$reason（$GITHUB_REPOSITORY の repository secret）"
+            exit 1
+          fi
+          echo "$reason"
+
   check:
+    needs: preflight
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.runner == 'bl-ephemeral-win') && fromJSON('["self-hosted","bl-ephemeral-win"]') || 'ubuntu-latest' }}
     # 自前の Windows 作業員（bl-ephemeral-win）でも ubuntu と同じ bash で走らせる（既定は pwsh になる・n=5048）
     defaults:
@@ -94,6 +149,8 @@ jobs:
       - name: Checkout this repo (判定器の取得)
         uses: actions/checkout@v4
         with:
+          repository: ${{ env.BL_SELF_REPO }}
+          ref: ${{ env.BL_SELF_REF }}
           path: _selfrepo
       - name: 判定器の単体テスト（docs-only）
         run: sh _selfrepo/.github/scripts/tests/is-docs-only.tests.sh
@@ -170,6 +227,8 @@ jobs:
       - name: Checkout this repo (判定器と証明書チェーンの取得)
         uses: actions/checkout@v4
         with:
+          repository: ${{ env.BL_SELF_REPO }}
+          ref: ${{ env.BL_SELF_REF }}
           path: _selfrepo
 
       # 判定器が壊れていたら、署名にも GA にも触る前にここで落とす（fail fast）。
@@ -181,6 +240,16 @@ jobs:
           sh _selfrepo/.github/scripts/tests/assert-dmg-freshness.tests.sh
           sh _selfrepo/.github/scripts/tests/select-mac-release.tests.sh
           sh _selfrepo/.github/scripts/tests/workflow-guards.tests.sh
+          sh _selfrepo/.github/scripts/tests/brand.tests.sh
+
+      - name: 版の表を読む（.github/scripts/brand.sh）
+        shell: bash
+        run: |
+          if ! out=$(sh _selfrepo/.github/scripts/brand.sh "$BL_BRAND_INPUT" "$GITHUB_REPOSITORY"); then
+            echo "::error::$out"
+            exit 1
+          fi
+          printf '%s\n' "$out" | tee -a "$GITHUB_ENV"
 
       # 「固定したから一致するはず」で済ませない（要件書 D2-2）。タグ・title・notes が
       # 名乗る SHA は、ここで採った **build の実 HEAD** から作る。
@@ -225,7 +294,7 @@ jobs:
       #    実行時に展開される内側の setup.tmp（Setup.e32）が未署名のまま残り、スマートアプリコントロール／
       #    App Control がそれをエラー 4551 で止める。ISCC は Setup.e32 を埋め込む前と、出来た exe の両方を署名する。
       # ⚠️ ISCC は「Running Sign Tool command:」に命令を印字する＝トークンは命令に書かず env: で jsign に渡す。
-      - name: Build BlueLampSetup.exe (Inno Setup・内側と外側を GlobalSign OV / Cloud KMS HSM で署名)
+      - name: Build Setup.exe（版は brand.sh・Inno Setup・内側と外側を GlobalSign OV / Cloud KMS HSM で署名)
         shell: pwsh
         run: |
           $token = gcloud auth print-access-token
@@ -237,19 +306,19 @@ jobs:
           # 署名の表示名（UAC の「プログラム名」）＝カタカナ（n=5225）。証明書の主体名・URL・exe の名前は変えない。
           #   ⚠️ --name に日本語を引数で渡すと、Windows の java 起動器が ANSI の符号頁で読み「??????」に化ける（build-13dad6c で実測）。
           #   ⇒ 名前は環境変数 BL_SIGN_NAME で渡し、_selfrepo/codesign/SignWithEnvName.java が jsign に --name として足す。
-          $env:BL_SIGN_NAME = 'ブルーランプ'
           $wrap = (Resolve-Path _selfrepo/codesign/SignWithEnvName.java).Path
           $env:BL_SIGNTOOL = "java -cp `"$jar`" `"$wrap`" --storetype GOOGLECLOUD" +
             " --keystore projects/yamatovision-blue-lamp/locations/asia-northeast1/keyRings/bluelamp-codesign" +
             " --storepass env:BL_GCP_TOKEN --alias ov-codesign-2026/cryptoKeyVersions/1" +
             " --certfile `"$chain`" --tsaurl http://timestamp.globalsign.com/tsa/r6advanced1 --tsmode RFC3161" +
-            " --alg SHA-256 --url https://github.com/yamatovision/bluelamp-download `$f"
-          powershell -ExecutionPolicy Bypass -File build/build.ps1
+            " --alg SHA-256 --url $($env:BL_DOWNLOAD_URL) `$f"
+          "brand=$env:BL_BRAND sign-name=$env:BL_SIGN_NAME url=$env:BL_DOWNLOAD_URL"
+          powershell -ExecutionPolicy Bypass -File build/build.ps1 -Brand $env:BL_BRAND
           if ($LASTEXITCODE -ne 0) { throw "build failed (exit $LASTEXITCODE)" }
       - name: Verify signature (発行元が株式会社命であること)
         shell: pwsh
         run: |
-          $sig = Get-AuthenticodeSignature Output/BlueLampSetup.exe
+          $sig = Get-AuthenticodeSignature (Join-Path Output $env:BL_SETUP_EXE)
           $sig | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate
           if ($sig.Status -ne 'Valid') { throw "signature status is $($sig.Status)" }
           if ($sig.SignerCertificate.Subject -notmatch 'MIKOTO') { throw "unexpected signer: $($sig.SignerCertificate.Subject)" }
@@ -261,7 +330,7 @@ jobs:
         shell: pwsh
         run: |
           $before = @(Get-ChildItem $env:TEMP -Directory -Filter 'is-*.tmp' -ErrorAction SilentlyContinue | ForEach-Object FullName)
-          $p = Start-Process -FilePath Output/BlueLampSetup.exe -PassThru
+          $p = Start-Process -FilePath (Join-Path Output $env:BL_SETUP_EXE) -PassThru
           $tmp = $null
           for ($i = 0; $i -lt 60 -and -not $tmp; $i++) {
             Start-Sleep -Seconds 1
@@ -293,7 +362,7 @@ jobs:
       #      workflow_dispatch のみで日次 GA と歩調が合わず、**日次がほぼ常に赤になる**＝
       #      誰も見なくなった赤が残る（PM 裁定）。exe と dmg が別 commit でありうることは
       #      notes に両方の sha7 を別々に書いて明示する（⛔ 片方で両方を代表させない）。
-      - name: mac の pre-release から BlueLampSetup.dmg を取り込む
+      - name: mac の pre-release から Setup.dmg を取り込む（版は brand.sh）
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -360,12 +429,12 @@ jobs:
           fi
           echo "$reason"
           if ! gh release download "$mac_tag" --repo "$GITHUB_REPOSITORY" \
-              --pattern BlueLampSetup.dmg --dir Output --clobber; then
-            echo "::warning::$mac_tag から BlueLampSetup.dmg を取得できなかった。GA を作り直さない（既存 GA はそのまま）"
+              --pattern "$BL_SETUP_DMG" --dir Output --clobber; then
+            echo "::warning::$mac_tag から ${BL_SETUP_DMG} を取得できなかった。GA を作り直さない（既存 GA はそのまま）"
             exit 0
           fi
-          if [ ! -s Output/BlueLampSetup.dmg ]; then
-            echo "::warning::$mac_tag から取り込んだ BlueLampSetup.dmg が無いか 0 バイト。GA を作り直さない（既存 GA はそのまま）"
+          if [ ! -s "Output/$BL_SETUP_DMG" ]; then
+            echo "::warning::$mac_tag から取り込んだ ${BL_SETUP_DMG} が無いか 0 バイト。GA を作り直さない（既存 GA はそのまま）"
             exit 0
           fi
           {
@@ -378,12 +447,12 @@ jobs:
           #    notes には既に両方の sha7 を別々に書いてあるが、ログと summary にも必ず残す。
           if [ "${mac_tag#mac-}" != "$BL_INSTALLER_SHA7" ]; then
             echo "::warning::exe と dmg の出所が違う: exe=$BL_INSTALLER_SHA7 / dmg=${mac_tag#mac-}（$mac_age 日前）。notes に両方を明記して出す"
-            printf '### exe と dmg の出所が違う\n\n| 成果物 | installer commit | 備考 |\n|---|---|---|\n| BlueLampSetup.exe | `%s` | この run でビルド |\n| BlueLampSetup.dmg | `%s` | `%s` から取り込み（%s 日前） |\n' \
+            printf '### exe と dmg の出所が違う\n\n| 成果物 | installer commit | 備考 |\n|---|---|---|\n| exe | `%s` | この run でビルド |\n| dmg | `%s` | `%s` から取り込み（%s 日前） |\n' \
               "$BL_INSTALLER_SHA7" "${mac_tag#mac-}" "$mac_tag" "$mac_age" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "exe と dmg は同じ installer commit（${BL_INSTALLER_SHA7}）から出ている"
           fi
-          ls -l Output/BlueLampSetup.dmg
+          ls -l "Output/$BL_SETUP_DMG"
 
       # exe と dmg の 2 行。どちらの hash も **手元のファイルから採り直す**
       # （pre-release 側の SHA256SUMS.txt を写さない＝二重情報源にしない・D2-5）。
@@ -392,11 +461,11 @@ jobs:
         shell: bash
         run: |
           cd Output
-          for f in BlueLampSetup.exe BlueLampSetup.dmg; do
+          for f in "$BL_SETUP_EXE" "$BL_SETUP_DMG"; do
             [ -s "$f" ] || { echo "::error::Output/$f が無いか 0 バイト"; exit 1; }
           done
           : > SHA256SUMS.txt
-          for f in BlueLampSetup.exe BlueLampSetup.dmg; do
+          for f in "$BL_SETUP_EXE" "$BL_SETUP_DMG"; do
             h=$(sha256sum "$f" | cut -d' ' -f1)
             printf '%s  %s\n' "$h" "$f" >> SHA256SUMS.txt
           done
@@ -416,7 +485,7 @@ jobs:
         if: env.BL_ASSETS_READY == '1'
         shell: bash
         run: |
-          assets=$(cd Output && ls -1 BlueLampSetup.exe BlueLampSetup.dmg SHA256SUMS.txt 2>/dev/null || true)
+          assets=$(cd Output && ls -1 "$BL_SETUP_EXE" "$BL_SETUP_DMG" SHA256SUMS.txt 2>/dev/null || true)
           sums=$(cat Output/SHA256SUMS.txt 2>/dev/null || true)
           if ! reason=$(sh _selfrepo/.github/scripts/assert-release-assets.sh "$assets" "$sums"); then
             echo "::error::$reason"
@@ -434,8 +503,8 @@ jobs:
           tag="build-${BL_INSTALLER_SHA7}"
           notes="$RUNNER_TEMP/release-notes.md"
           cat > "$notes" <<NOTES
-          BlueLampSetup.exe: bluelamp-installer @ **${BL_INSTALLER_SHA7}**（full \`${BL_INSTALLER_SHA}\`）からの署名済み自動ビルド（run ${GITHUB_RUN_ID}）。
-          BlueLampSetup.dmg: pre-release \`${BL_MAC_TAG}\` ＝ bluelamp-installer @ **${BL_MAC_SHA7}** から取り込んだ署名・公証・staple 済みビルド。
+          ${BL_SETUP_EXE}: インストーラーのソース @ **${BL_INSTALLER_SHA7}**（full \`${BL_INSTALLER_SHA}\`）からの署名済み自動ビルド（run ${GITHUB_RUN_ID}）。
+          ${BL_SETUP_DMG}: pre-release \`${BL_MAC_TAG}\` ＝ インストーラーのソース @ **${BL_MAC_SHA7}** から取り込んだ署名・公証・staple 済みビルド。
 
           ⚠️ **exe と dmg は別の installer commit から作られていることがある。**上の 2 行がそれぞれの出所であり、
           ⛔ 片方の sha7 で両方を代表させていない（タグ名 \`build-<sha7>\` が指すのは **exe 側**の commit である）。
@@ -454,11 +523,11 @@ jobs:
             gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
           fi
           gh release create "$tag" \
-            Output/BlueLampSetup.exe Output/BlueLampSetup.dmg Output/SHA256SUMS.txt \
+            "Output/$BL_SETUP_EXE" "Output/$BL_SETUP_DMG" Output/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
             --prerelease \
             --latest=false \
-            --title "BlueLampSetup v${BL_VERSION} ($tag)" \
+            --title "${BL_SETUP_NAME} v${BL_VERSION} ($tag)" \
             --notes-file "$notes"
           echo "BL_PUBLISHED=1" >> "$GITHUB_ENV"
 
@@ -511,7 +580,7 @@ jobs:
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null) || latest='(none)'
           {
             printf '### GA を作り直していない\n\n'
-            printf 'BlueLampSetup.dmg を取り込めなかったため、`gh release delete --cleanup-tag` も\n'
+            printf '%s を取り込めなかったため、`gh release delete --cleanup-tag` も\n' "$BL_SETUP_DMG"
             printf '`gh release create` も撃っていない。**既存の GA release は 1 バイトも動いていない。**\n\n'
             printf '| 項目 | 値 |\n|---|---|\n'
             printf '| 揃わなかった理由 | %s |\n' "${BL_NOT_READY_REASON:-（理由が記録されていない＝取り込み step の想定外の経路）}"

@@ -25,13 +25,25 @@ check_promote() {
     ! printf '%s\n' "$on" | grep -Eq '^[[:space:]]+(schedule|push|pull_request|pull_request_target|workflow_run|release):' || return 1
     return 0
 }
+# 判定: 版で違う名前（Setup の exe・dmg の名）を workflow に直に書かない。正本は brand.sh の表だけ（n=6105）
+#   コメント行（先頭が #）は数えない。installer/BlueLampSetup.iss（両版が共有する元）は名前でないので除く。
+check_no_brand_literal() {
+    f=$1
+    ! grep -v '^[[:space:]]*#' "$f" | grep -v 'installer/BlueLampSetup.iss' | grep -Eq '(BlueLamp|BizBoost)Setup\.(exe|dmg)' || return 1
+    return 0
+}
 ok() { _l=$1; shift; if "$@"; then pass=$((pass+1)); else printf 'FAIL(合格するはずが落ちた): %s\n' "$_l" >&2; fail=$((fail+1)); fi; }
 ng() { _l=$1; shift; if "$@"; then printf 'FAIL(落ちるはずが合格した): %s\n' "$_l" >&2; fail=$((fail+1)); else pass=$((pass+1)); fi; }
 
 ok '陽性対照: build-release.yml は pre-release しか作らない' check_build "$wf/build-release.yml"
 ok '陽性対照: promote-release.yml は dispatch だけ'          check_promote "$wf/promote-release.yml"
 
+for w in build-release release-macos promote-release; do
+    ok "陽性対照: $w.yml は版の名前を直に書かない" check_no_brand_literal "$wf/$w.yml"
+done
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+sed 's/"\$BL_SETUP_DMG" SHA256SUMS.txt; do/BlueLampSetup.dmg SHA256SUMS.txt; do/' "$wf/release-macos.yml" > "$tmp/m1.yml"
+ng '陰性対照: 版の名前を直に書くと落ちる'                    check_no_brand_literal "$tmp/m1.yml"
 sed 's/--latest=false/--latest/' "$wf/build-release.yml" > "$tmp/b1.yml"
 ng '陰性対照: --latest（自動 GA）に戻すと落ちる'            check_build "$tmp/b1.yml"
 grep -v -- '--prerelease \\' "$wf/build-release.yml" > "$tmp/b2.yml"

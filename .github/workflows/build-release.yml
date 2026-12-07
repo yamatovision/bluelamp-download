@@ -30,15 +30,18 @@ name: build-release
 #        「固定したから一致するはず」で済ませず、build の実 HEAD と突き合わせて **実測で assert** する
 #        （.github/scripts/assert-build-sha-matches.sh）。
 #  2. **dmg の消失**: `gh release delete --cleanup-tag` の直後に exe と SUMS の **2 つだけ**を渡して
-#     release を作り直していたため、手作業で GA に載せた BlueLampSetup.dmg と SUMS の dmg 行が
-#     次の実走 1 回で黙って消え、releases/latest/download/BlueLampSetup.dmg が 404 に戻った。
-#     ⇒ dmg を release-macos.yml が出した `mac-<sha7>` pre-release から取り込み、**3 点が揃って
-#        いることを確かめてから**でなければ既存 GA に触らない（`--cleanup-tag` は不可逆）。
-#        揃わないときの正しい振る舞いは「exe だけで作り直す」ではなく **GA を作り直さないこと**。
-#        🚨 **赤で止めるのではない**（PM 裁定 2026-09-07）——`release-macos.yml` は
-#           workflow_dispatch のみで日次と歩調が合わず、赤にすると**日次がほぼ常に赤**になり
-#           「誰も見なくなった赤」が残る。⇒ warning ＋ no-op で終わり、既存 GA は 1 バイトも動かない。
-#           ⛔ この段落は実装と対で直すこと（前の版の「赤で止める」がヘッダにだけ残っていた）。
+#     release を作り直していたため、手作業で GA に載せた BlueLampSetup.dmg が次の実走で黙って消えた。
+#     ⇒ 3 点が揃っていることを確かめてからでなければ release を作らない。
+#
+# ━━ exe と dmg は同じ installer commit から 1 回の走りで出す（箱 n=6253）━━
+#   以前は dmg を「最新の mac-* pre-release」から拾っていた。release-macos.yml が手で起こすときだけだったため、
+#   installer の Mac の台本が変わっても dmg だけ古いまま Latest に載った（n=6251: exe=c3363bc・dmg=fa937e8）。
+#   ⇒ check が決めたフル SHA で release-macos.yml を workflow_call で呼んで mac-<sha7> を作り（既に在れば作らない＝
+#     Apple への提出は installer の新しい commit 1 本につき 1 回）、build はその mac-<sha7> だけを取り込む。
+#     取れなければ赤で止まる（同じ走りの中で作った物なので、取れないのは本物の故障）。最新を拾う選び方と
+#     鮮度の門は要らなくなったので消した。
+#   🔑 同じ sha7 の build-<sha7> が既に GA のとき、その GA の dmg は同じ sha の mac-<sha7> から作られている
+#     ＝「GA の dmg だけ古い」はこの作りでは生まれない。GA には今までどおり触らない（作り直さない）。
 
 on:
   workflow_dispatch:
@@ -70,16 +73,20 @@ on:
         required: true
       GCP_SIGNING_SERVICE_ACCOUNT:
         required: true
+      # dmg を同じ SHA で作る release-macos.yml へそのまま渡す（n=6253）。在るか無いかは release-macos の
+      #   preflight が名前を出して赤で落とす＝ここは required: false（呼び手を足す順で走りが壊れないように）。
+      APPLE_CERTIFICATE:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_API_KEY_P8:
+        required: false
 
 permissions:
   contents: write
   id-token: write   # Google Cloud への Workload Identity 連携に必要（コード署名）
 
 env:
-  # 取り込む dmg の鮮度の上限（日）。これを超えたら GA を作り直さない（赤にはしない）。
-  # 🚨 **この数値の正本はここ 1 箇所**（CTO 裁定 2026-09-10・案 A3 で 30 日）。判定器
-  #    .github/scripts/assert-dmg-freshness.sh には埋めていないので、変えるならここだけ直す。
-  BL_MAC_DMG_MAX_AGE_DAYS: '30'
   # 直に dispatch／schedule で走るときは inputs.brand が無い＝BlueLamp 版（n=6105）
   BL_BRAND_INPUT: ${{ inputs.brand || 'bluelamp' }}
   # 判定器と証明書チェーンはこのリポ（bluelamp-download）の物だけを使う。BizBoost から呼ばれたときは main。
@@ -136,6 +143,7 @@ jobs:
       sha: ${{ steps.decide.outputs.sha }}
       sha7: ${{ steps.decide.outputs.sha7 }}
       build_needed: ${{ steps.decide.outputs.build_needed }}
+      mac_exists: ${{ steps.mac.outputs.mac_exists }}
     steps:
       - name: Checkout installer main (read-only deploy key)
         uses: actions/checkout@v4
@@ -207,10 +215,51 @@ jobs:
             echo "build_needed=true" >> "$GITHUB_OUTPUT"
             echo "new commit $SHA7 -> build"
           fi
+      # 同じ SHA の mac-<sha7> が既に在るか（n=6253）。在れば Apple へ出し直さずそれを取り込む。
+      # 🚨 「無い」は 404 のときだけ。⛔ API の失敗を「無い」と読まない（測れないものは赤）。
+      - name: 同じ SHA の mac pre-release が在るか
+        id: mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA7: ${{ steps.decide.outputs.sha7 }}
+        run: |
+          set -uo pipefail
+          tag="mac-$SHA7"
+          if out=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.prerelease' 2>&1); then
+            if [ "$out" != "true" ]; then
+              echo "::error::$tag が在るが pre-release ではない（prerelease=$out）"
+              exit 1
+            fi
+            echo "mac_exists=true" >> "$GITHUB_OUTPUT"
+            echo "$tag は既に在る -> 作らずに取り込む"
+          elif printf '%s' "$out" | grep -q 'HTTP 404'; then
+            echo "mac_exists=false" >> "$GITHUB_OUTPUT"
+            echo "$tag は無い -> release-macos.yml で作る"
+          else
+            echo "::error::$tag の在る無しを測れなかった: $out"
+            exit 1
+          fi
+
+  # 同じ SHA の dmg を作る（n=6253）。mac-<sha7> が既に在れば作らない（Apple への提出を 1 commit 1 回に）。
+  mac:
+    needs: check
+    if: needs.check.outputs.build_needed == 'true' && needs.check.outputs.mac_exists != 'true'
+    uses: yamatovision/bluelamp-download/.github/workflows/release-macos.yml@main
+    with:
+      brand: ${{ inputs.brand || 'bluelamp' }}
+      installer_ref: ${{ needs.check.outputs.sha }}
+    secrets:
+      INSTALLER_DEPLOY_KEY: ${{ secrets.INSTALLER_DEPLOY_KEY }}
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
 
   build:
-    needs: check
-    if: needs.check.outputs.build_needed == 'true'
+    needs: [check, mac]
+    # mac は「作った（success）」か「既に在るので作らなかった（skipped）」のどちらかで進む。失敗・取り消しなら進まない。
+    if: >-
+      always() && needs.check.result == 'success' && needs.check.outputs.build_needed == 'true'
+      && (needs.mac.result == 'success' || needs.mac.result == 'skipped')
     runs-on: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.runner == 'bl-ephemeral-win') && fromJSON('["self-hosted","bl-ephemeral-win"]') || 'windows-latest' }}
     steps:
       # 🚨 installer を先に root へ、このリポを後から _selfrepo へ。
@@ -237,8 +286,6 @@ jobs:
         run: |
           sh _selfrepo/.github/scripts/tests/assert-build-sha-matches.tests.sh
           sh _selfrepo/.github/scripts/tests/assert-release-assets.tests.sh
-          sh _selfrepo/.github/scripts/tests/assert-dmg-freshness.tests.sh
-          sh _selfrepo/.github/scripts/tests/select-mac-release.tests.sh
           sh _selfrepo/.github/scripts/tests/workflow-guards.tests.sh
           sh _selfrepo/.github/scripts/tests/brand.tests.sh
 
@@ -350,114 +397,32 @@ jobs:
           "| 内側 setup.tmp | $($sig.Status)（$($sig.SignerCertificate.Subject)） |" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
       # ---- コード署名ここまで ----
 
-      # 🚨 dmg はここで **既に署名・公証・staple 済みのもの**を取り込む（要件書 D2-6）。
-      #    再署名も再パッケージもしない。hash は取り込んだファイルから採り直す（D2-5）。
-      #
-      # 🚨 取れなくても **赤にしない**（PM 裁定 2026-09-07）。代わりに「揃わなければ GA を
-      #    作り直さない」へ倒す。⇒ 既存の GA release には 1 バイトも触れずに warning で終わる。
-      #    🔑 これで「dmg が黙って消える」は構造的に起きなくなる——**消す前に揃っていることが
-      #      条件**だからである（`gh release delete --cleanup-tag` は不可逆・fail-safe defaults）。
-      #    ⛔ 「exe だけで release を作り直す」ことはしない。それが消失そのものだった。
-      #    ⚠️ 同一 sha7 の `mac-<sha7>` を必須にはしない。`release-macos.yml` は
-      #      workflow_dispatch のみで日次 GA と歩調が合わず、**日次がほぼ常に赤になる**＝
-      #      誰も見なくなった赤が残る（PM 裁定）。exe と dmg が別 commit でありうることは
-      #      notes に両方の sha7 を別々に書いて明示する（⛔ 片方で両方を代表させない）。
-      - name: mac の pre-release から Setup.dmg を取り込む（版は brand.sh）
+      # 🚨 dmg は **同じ installer commit の mac-<sha7>**（この走りの mac job が作ったか、既に在った物）を
+      #    署名・公証・staple 済みのまま取り込む。再署名も再パッケージもしない。hash は取り込んだファイルから採り直す。
+      #    取れなければ **赤で止まる**（n=6253: 同じ走りで作った物が取れないのは本物の故障）。release を作る前に止まる
+      #    ので既存の release には 1 バイトも触れない。⛔ 別の sha の mac-* で代わりにしない（それが n=6251 の事故）。
+      - name: 同じ SHA の mac pre-release から Setup.dmg を取り込む（版は brand.sh）
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # 🚨 `shell: bash` の既定は `bash --noprofile --norc -eo pipefail` で、ここに書く
-          #    `set -uo pipefail` は **`-e` を消さない**。⇒ 下のコマンド置換が失敗すると
-          #    step が **赤**になり、「dmg が取れなくても赤にしない」（PM 裁定）がこの経路だけ
-          #    通らなくなる。**失敗も明示的に warning ＋ exit 0 へ倒す**こと。
-          #    🔬 実測: bash --noprofile --norc -eo pipefail -c 'set -uo pipefail; x=$(false); echo reached'
-          #            → exit=1 で `reached` は出ない（`set +e` を書かない限り置換の失敗で即死する）。
-          set -uo pipefail
-          echo "BL_ASSETS_READY=0" >> "$GITHUB_ENV"
-          # ⛔ `set +e` で受けないこと（step の残り全部で -e が外れ、GITHUB_ENV への書き込み
-          #    失敗まで無音になる）。**この 1 コマンドだけ** `|| { … exit 0; }` で受ける。
-          # 🚨 経過日数は **gh 同梱の jq（gojq）に計算させる**。⛔ `date -d` を使わないこと——
-          #    この step は windows ランナーの Git Bash で走り、GNU/BSD で `date` の書式が違う。
-          #    `now` と `fromdateiso8601` はどちらの機体でも同じ結果になる。
-          #
-          # 🚨 使うのは **publishedAt**。⛔ `createdAt` を使うな——**GitHub の release の
-          #    `createdAt` は「タグが指す commit の日時」であって公開日時ではない**。
-          #    🔬 2026-09-10 の実配布事故: `mac-abd434b`（当日公開）と `mac-0ae7e11`（9 日前公開）が
-          #       **どちらも createdAt = 2026-08-31T12:22:55Z**（同じ commit を指すタグだから）で、
-          #       並べ替えが判別子にならず **9 日前のほうが GA に載った**。
-          #    ⛔ 経過日数を createdAt から出すと、**1 時間前に作った dmg も「9 日前」になる**
-          #       ＝鮮度ガードが dmg の年齢でなく commit の年齢を測る別物になる。
-          #
-          # 🚨 どれを選ぶかの判断は判定器に置く（テストできない場所に判断を置かない）。
-          #    ここは「候補と経過日数を測って渡す」だけ。⛔ 並び順に意味を持たせない。
-          mac_list=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
-            --json tagName,isPrerelease,publishedAt \
-            --jq '[.[] | select(.isPrerelease and (.tagName | startswith("mac-")))]
-                  | map("\(.tagName) \((now - (.publishedAt | fromdateiso8601)) / 86400 | floor)")
-                  | join("\n")') || {
-            echo "::warning::mac- の pre-release を一覧できなかった（GitHub API の一時障害等）。dmg を取り込めないので GA を作り直さない（既存 GA はそのまま）"
-            echo "BL_NOT_READY_REASON=mac- の pre-release を一覧できなかった（GitHub API の一時障害等）" >> "$GITHUB_ENV"
-            exit 0
-          }
-          if [ -z "$mac_list" ]; then
-            echo "::warning::mac- で始まる pre-release が 1 つも無い。dmg を取り込めないので GA を作り直さない（既存 GA はそのまま）"
-            echo "BL_NOT_READY_REASON=mac- で始まる pre-release が 1 つも無い（release-macos.yml を先に走らせること）" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          echo "候補:"
-          printf '%s\n' "$mac_list" | sed 's/^/  /'
-          if ! sel=$(sh _selfrepo/.github/scripts/select-mac-release.sh "$mac_list" "$BL_INSTALLER_SHA7"); then
-            echo "::warning::mac- の pre-release を選べなかった: ${sel}。GA を作り直さない（既存 GA はそのまま）"
-            echo "BL_NOT_READY_REASON=mac- の pre-release を選べなかった: ${sel}" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          mac_tag=${sel%% *}
-          mac_rest=${sel#* }
-          mac_age=${mac_rest%% *}
-          mac_why=${mac_rest##* }
-          echo "dmg の取り込み元: ${mac_tag}（${mac_age} 日前・選んだ理由 ${mac_why}）"   # 🚨 $var の直後に全角文字を置かない（bash が変数名に取り込む）
-
-          # 🚨 鮮度ガード（CTO 裁定 2026-09-10・案 A3）。release-macos.yml は dispatch 専用で
-          #    日次と歩調が合わないため、**誰も撃たなければ同じ dmg が永遠に「最新」として GA に
-          #    載り続ける**（板 #707 の症状＝人手で載せた 1 本が正解であり続けた状態の再生産）。
-          #    ⇒ 古くなる方向にだけ歯止めを置く。⛔ ここも赤にはしない（no-op へ倒す）。
-          if ! reason=$(sh _selfrepo/.github/scripts/assert-dmg-freshness.sh "$mac_age" "$BL_MAC_DMG_MAX_AGE_DAYS"); then
-            echo "::warning::$reason"
-            echo "BL_NOT_READY_REASON=$reason" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          echo "$reason"
-          if ! gh release download "$mac_tag" --repo "$GITHUB_REPOSITORY" \
-              --pattern "$BL_SETUP_DMG" --dir Output --clobber; then
-            echo "::warning::$mac_tag から ${BL_SETUP_DMG} を取得できなかった。GA を作り直さない（既存 GA はそのまま）"
-            exit 0
-          fi
+          set -euo pipefail
+          mac_tag="mac-${BL_INSTALLER_SHA7}"
+          gh release download "$mac_tag" --repo "$GITHUB_REPOSITORY" --pattern "$BL_SETUP_DMG" --dir Output --clobber
           if [ ! -s "Output/$BL_SETUP_DMG" ]; then
-            echo "::warning::$mac_tag から取り込んだ ${BL_SETUP_DMG} が無いか 0 バイト。GA を作り直さない（既存 GA はそのまま）"
-            exit 0
+            echo "::error::$mac_tag から取り込んだ ${BL_SETUP_DMG} が無いか 0 バイト"
+            exit 1
           fi
           {
             echo "BL_MAC_TAG=$mac_tag"
-            echo "BL_MAC_SHA7=${mac_tag#mac-}"
-            echo "BL_ASSETS_READY=1"
+            echo "BL_MAC_SHA7=${BL_INSTALLER_SHA7}"
           } >> "$GITHUB_ENV"
-          # ⚠️ exe と dmg が別の installer commit から作られていること自体は許す（PM 裁定＝
-          #    同一 sha7 必須にすると日次がほぼ常に赤になる）。⛔ ただし**黙って混ぜない**。
-          #    notes には既に両方の sha7 を別々に書いてあるが、ログと summary にも必ず残す。
-          if [ "${mac_tag#mac-}" != "$BL_INSTALLER_SHA7" ]; then
-            echo "::warning::exe と dmg の出所が違う: exe=$BL_INSTALLER_SHA7 / dmg=${mac_tag#mac-}（$mac_age 日前）。notes に両方を明記して出す"
-            printf '### exe と dmg の出所が違う\n\n| 成果物 | installer commit | 備考 |\n|---|---|---|\n| exe | `%s` | この run でビルド |\n| dmg | `%s` | `%s` から取り込み（%s 日前） |\n' \
-              "$BL_INSTALLER_SHA7" "${mac_tag#mac-}" "$mac_tag" "$mac_age" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "exe と dmg は同じ installer commit（${BL_INSTALLER_SHA7}）から出ている"
-          fi
+          echo "exe と dmg は同じ installer commit（${BL_INSTALLER_SHA7}）から出ている"
           ls -l "Output/$BL_SETUP_DMG"
 
       # exe と dmg の 2 行。どちらの hash も **手元のファイルから採り直す**
       # （pre-release 側の SHA256SUMS.txt を写さない＝二重情報源にしない・D2-5）。
       - name: Generate SHA256SUMS.txt (exe と dmg の 2 行)
-        if: env.BL_ASSETS_READY == '1'
         shell: bash
         run: |
           cd Output
@@ -473,7 +438,6 @@ jobs:
 
       - name: Read AppVersion
         id: ver
-        if: env.BL_ASSETS_READY == '1'
         shell: pwsh
         run: |
           $v = (Select-String -Path installer/BlueLampSetup.iss -Pattern '^AppVersion=(.+)$').Matches[0].Groups[1].Value.Trim()
@@ -482,7 +446,6 @@ jobs:
       # 🚨 `gh release delete --cleanup-tag` は不可逆。**消す前に**3 点が揃っていることを確かめる
       #    （要件書 D2-4・fail-safe defaults）。ここが赤なら既存 GA は 1 バイトも動かない。
       - name: 3 アセットが揃っていることを delete の前に確かめる
-        if: env.BL_ASSETS_READY == '1'
         shell: bash
         run: |
           assets=$(cd Output && ls -1 "$BL_SETUP_EXE" "$BL_SETUP_DMG" SHA256SUMS.txt 2>/dev/null || true)
@@ -494,7 +457,6 @@ jobs:
           echo "$reason"
 
       - name: Publish pre-release（Latest にしない・GA は promote-release.yml でだけ作る）
-        if: env.BL_ASSETS_READY == '1'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -506,8 +468,7 @@ jobs:
           ${BL_SETUP_EXE}: インストーラーのソース @ **${BL_INSTALLER_SHA7}**（full \`${BL_INSTALLER_SHA}\`）からの署名済み自動ビルド（run ${GITHUB_RUN_ID}）。
           ${BL_SETUP_DMG}: pre-release \`${BL_MAC_TAG}\` ＝ インストーラーのソース @ **${BL_MAC_SHA7}** から取り込んだ署名・公証・staple 済みビルド。
 
-          ⚠️ **exe と dmg は別の installer commit から作られていることがある。**上の 2 行がそれぞれの出所であり、
-          ⛔ 片方の sha7 で両方を代表させていない（タグ名 \`build-<sha7>\` が指すのは **exe 側**の commit である）。
+          exe と dmg は同じ installer commit から同じ走りで出している（タグ名 \`build-<sha7>\` の commit）。
           SHA256 は SHA256SUMS.txt（exe と dmg の 2 行）を参照。hash はこの release に載っているファイルから採り直したもの。
           NOTES
           # 🚨 同名タグが既に **GA** なら触らない（撃ち直しで GA を消さない）。GA の作り直しは
@@ -567,26 +528,3 @@ jobs:
             echo "::error::releases/latest が動いた（'$before' → '$latest'）。このワークフローは GA に触らない"
             exit 1
           fi
-
-      # 🚨 「何も起きなかった」を無音で終わらせない（潔癖性）。揃わなかったことと、
-      #    既存 GA に触れていないことを必ず残す。⛔ ここで release を作り直さない。
-      - name: 3 アセットが揃わなかったので GA を作り直していない
-        if: env.BL_ASSETS_READY != '1'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -uo pipefail
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null) || latest='(none)'
-          {
-            printf '### GA を作り直していない\n\n'
-            printf '%s を取り込めなかったため、`gh release delete --cleanup-tag` も\n' "$BL_SETUP_DMG"
-            printf '`gh release create` も撃っていない。**既存の GA release は 1 バイトも動いていない。**\n\n'
-            printf '| 項目 | 値 |\n|---|---|\n'
-            printf '| 揃わなかった理由 | %s |\n' "${BL_NOT_READY_REASON:-（理由が記録されていない＝取り込み step の想定外の経路）}"
-            printf '| exe をビルドした installer SHA | `%s` |\n' "$BL_INSTALLER_SHA"
-            printf '| releases/latest（変えていない） | `%s` |\n' "$latest"
-            printf '\n⛔ 「exe だけで作り直す」ことはしない（それが dmg 消失そのものだった）。\n'
-            printf 'dmg を出すには `release-macos.yml` を先に走らせること。\n'
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "::warning::3 アセットが揃わなかったので GA を作り直していない（releases/latest = $latest のまま）"

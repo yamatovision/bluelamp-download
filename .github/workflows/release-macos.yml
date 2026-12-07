@@ -62,6 +62,12 @@ on:
         description: 'pre-release を作らず、ビルド・署名・公証・staple・検証だけ行う'
         type: boolean
         default: false
+      installer_ref:
+        # 箱 n=6253: build-release.yml が exe と同じ installer の commit（フル SHA）で dmg を作るときに渡す。
+        #   渡されたら、その SHA を checkout し、実 HEAD が一致することを実測してからタグ名に使う。
+        description: 'installer の commit（フル SHA）。省略＝main'
+        type: string
+        default: ''
     secrets:
       INSTALLER_DEPLOY_KEY:
         required: true
@@ -127,11 +133,11 @@ jobs:
     steps:
       # 🚨 installer を先に root へ、このリポを後から _selfrepo へ。
       #    （root への checkout は作業ディレクトリを掃除するので、順序を入れ替えないこと）
-      - name: Checkout installer main (read-only deploy key)
+      - name: Checkout installer (read-only deploy key・既定 main／build-release からは exe と同じ SHA)
         uses: actions/checkout@v4
         with:
           repository: yamatovision/bluelamp-installer
-          ref: main
+          ref: ${{ inputs.installer_ref || 'main' }}
           ssh-key: ${{ secrets.INSTALLER_DEPLOY_KEY }}
 
       - name: Checkout this repo (判定器の取得のみ)
@@ -146,6 +152,7 @@ jobs:
         run: |
           sh _selfrepo/.github/scripts/tests/release-verdict.tests.sh
           sh _selfrepo/.github/scripts/tests/brand.tests.sh
+          sh _selfrepo/.github/scripts/tests/assert-build-sha-matches.tests.sh
 
       - name: 版の表を読む（.github/scripts/brand.sh）
         run: |
@@ -168,11 +175,21 @@ jobs:
       #    食い違った**。本 workflow は **単一ジョブで checkout し、その SHA を自分のタグ名に使う**
       #    ので、タグと中身は構造的に一致する（build-release.yml の check にも依存しない）。
       - name: installer の SHA を確定し、タグ名を決める
+        env:
+          BL_INSTALLER_REF: ${{ inputs.installer_ref }}
         run: |
           set -euo pipefail
           . "$GITHUB_WORKSPACE/_selfrepo/.github/scripts/release-verdict.sh"
           sha=$(git rev-parse HEAD)
           sha7=$(git rev-parse --short=7 HEAD)
+          # 渡された SHA と実 HEAD を突き合わせる（「固定したから一致するはず」で済ませない・n=6253）
+          if [ -n "${BL_INSTALLER_REF:-}" ]; then
+            if ! reason=$(sh "$GITHUB_WORKSPACE/_selfrepo/.github/scripts/assert-build-sha-matches.sh" "$BL_INSTALLER_REF" "$sha"); then
+              echo "::error::$reason"
+              exit 1
+            fi
+            echo "$reason"
+          fi
           tag="${BL_MAC_TAG_PREFIX}${sha7}"
           if ! reason=$(bl_verdict_tag_prefix "$tag"); then
             echo "::error::$reason"

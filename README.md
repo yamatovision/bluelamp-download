@@ -42,7 +42,7 @@
 - **Windows**: `.github/workflows/build-release.yml` が windows ランナー＋Inno Setup（`build/build.ps1`）でビルドし、このリポジトリの Release（tag: `build-<sha7>`）として公開します
   - トリガー: 毎日 06:17 JST（実際の発火は 1.5〜2 時間遅れる）の自動検知で **pre-release**（`build-<sha7>`・Latest にしない）を作る／手動 `gh workflow run build-release -R yamatovision/bluelamp-download`
   - **GA（`releases/latest`）への昇格は `.github/workflows/promote-release.yml` の dispatch でだけ行う**（検証した sha を `gh workflow run promote-release -R yamatovision/bluelamp-download -f tag=build-<sha7>`）。以前の「GA を止めるための placeholder 前置」は不要（板 #936 系統⑤③）
-- **Mac**: `.github/workflows/release-macos.yml`（手動 dispatch のみ）が dmg をビルドし、署名・公証・staple して `mac-<sha7>` タグの pre-release として発行します。dmg を exe と一緒に `build-<sha7>` の pre-release へ載せるのは `build-release.yml` 側で（`.github/scripts/select-mac-release.sh` が載せる dmg を選ぶ）、GA へは `promote-release.yml` で昇格させます
+- **Mac**: `build-release.yml` が exe と同じ installer の commit で `release-macos.yml` を呼び、dmg をビルド・署名・公証・staple して `mac-<sha7>` タグの pre-release にしてから、exe と一緒に `build-<sha7>` の pre-release へ載せます（同じ commit の `mac-<sha7>` が既に在れば作り直さない）。`release-macos.yml` は手動 dispatch でも単独で撃てます。GA へは `promote-release.yml` で昇格させます
 - **BizBoost 版も同じ 3 本で出す**（箱 n=6105）: 3 本は `workflow_call`（入力 `brand`）でも呼べ、`mikoto-co-jp/bizboost-download` は `uses: yamatovision/bluelamp-download/.github/workflows/<f>.yml@main` で呼ぶだけ（写しを持たない）。版で違う値（成果物の名前・署名の表示名・URL・出す先のリポ）は `.github/scripts/brand.sh` の表だけが持ち、版と出す先のリポの組もそこで固定する。秘密は呼ぶ側のリポに置いたまま明示で渡す。一時 keychain のパスワードは秘密に置かず job の中で作る
 - 認証: installer リポの read-only deploy key（Secret `INSTALLER_DEPLOY_KEY`）のみ。ソースコードは公開されません（公開されるのはビルド済みのインストーラと SHA256 のみ）
 

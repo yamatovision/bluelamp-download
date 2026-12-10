@@ -7,10 +7,10 @@ name: promote-release
 #    GA は「検証した sha をこの dispatch で昇格させる」という意図的な 1 手になった。⛔ placeholder は要らない。
 #
 # 使い方（検証してから撃つ）:
-#   ① GA の前に installer リポ（yamatovision/bluelamp-installer）の build/win/gate/gate.sh all ots|admin|firstedge を
+#   ① GA の前に installer リポ（yamatovision/bluelamp-installer）の build/win/gate/gate.sh all ots|admin|firstedge|dns を
 #      その pre-release の exe（GATE_TAG=build-<sha7>）で撃ち、gate-line.sh で合格の 1 行
-#      `windows-gate: v1 exe=… sha256=… shapes=ots:pass,admin:pass,firstedge:pass installer=… cli=… at=…`
-#      を pre-release の本文に書く（手順は installer の docs/DEPLOYMENT.md・箱 n=6450）。行が無い・exe の sha が違う・pass 以外があれば下の段で赤になる
+#      `windows-gate: v2 exe=… sha256=… shapes=ots:pass,admin:pass,firstedge:pass,dns:pass installer=… cli=… at=…`
+#      を pre-release の本文に書く（手順は installer の docs/DEPLOYMENT.md・箱 n=6450／dns の形と v2 は n=6460。v1 の行は赤）。行が無い・exe の sha が違う・pass 以外があれば下の段で赤になる
 #   ② gh workflow run promote-release -R yamatovision/bluelamp-download -f tag=build-<sha7>
 #
 # 🚨 schedule・push・pull_request では絶対に走らせない（ガード: .github/scripts/tests/workflow-guards.tests.sh）。

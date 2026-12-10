@@ -40,12 +40,22 @@ check_windows_gate() {
     [ -n "$g" ] && [ -n "$e" ] && [ "$g" -lt "$e" ] || return 1
     return 0
 }
+# 判定: promote-release.yml は判定器を呼ぶ前に判定器の単体テストを撃つ（v1 の行・dns の無い行が赤になることを
+#   毎回の昇格で確かめる・箱 n=6460）
+check_windows_gate_tests() {
+    f=$1
+    t=$(grep -n 'sh \.github/scripts/tests/assert-windows-gate\.tests\.sh' "$f" | head -1 | cut -d: -f1)
+    g=$(grep -n 'sh \.github/scripts/assert-windows-gate\.sh' "$f" | head -1 | cut -d: -f1)
+    [ -n "$t" ] && [ -n "$g" ] && [ "$t" -lt "$g" ] || return 1
+    return 0
+}
 ok() { _l=$1; shift; if "$@"; then pass=$((pass+1)); else printf 'FAIL(合格するはずが落ちた): %s\n' "$_l" >&2; fail=$((fail+1)); fi; }
 ng() { _l=$1; shift; if "$@"; then printf 'FAIL(落ちるはずが合格した): %s\n' "$_l" >&2; fail=$((fail+1)); else pass=$((pass+1)); fi; }
 
 ok '陽性対照: build-release.yml は pre-release しか作らない' check_build "$wf/build-release.yml"
 ok '陽性対照: promote-release.yml は dispatch だけ'          check_promote "$wf/promote-release.yml"
 ok '陽性対照: promote は GA の前に windows-gate を確かめる'   check_windows_gate "$wf/promote-release.yml"
+ok '陽性対照: promote は判定器の前にその単体テストを撃つ'   check_windows_gate_tests "$wf/promote-release.yml"
 
 for w in build-release release-macos promote-release; do
     ok "陽性対照: $w.yml は版の名前を直に書かない" check_no_brand_literal "$wf/$w.yml"
@@ -62,6 +72,8 @@ ng '陰性対照: promote に schedule を足すと落ちる'           check_pr
 
 grep -v 'sh \.github/scripts/assert-windows-gate\.sh' "$wf/promote-release.yml" > "$tmp/p2.yml"
 ng '陰性対照: promote から windows-gate の判定を外すと落ちる' check_windows_gate "$tmp/p2.yml"
+grep -v 'sh \.github/scripts/tests/assert-windows-gate\.tests\.sh' "$wf/promote-release.yml" > "$tmp/p3.yml"
+ng '陰性対照: promote から判定器の単体テストを外すと落ちる' check_windows_gate_tests "$tmp/p3.yml"
 
 printf 'workflow-guards: %s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

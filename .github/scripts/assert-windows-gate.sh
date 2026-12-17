@@ -1,26 +1,28 @@
 #!/bin/sh
 # assert-windows-gate.sh — pre-release（build-<sha7>）の本文に、会社の Windows の形の試験の合格の 1 行が
-# 在り、その行が「いま昇格させる exe」の物であることを判定する。箱 n=6450・v2 は箱 n=6460。
+# 在り、その行が「いま昇格させる exe」の物であることを判定する。箱 n=6450・v2 は箱 n=6460・v3 は箱 n=6782。
 #
 # 使い方:
 #   sh .github/scripts/assert-windows-gate.sh "<release の本文>" "<SHA256SUMS.txt の中身>"
 #   合格 → exit 0 ／ 不合格・読めない → exit 1（理由を 1 行 stdout へ）
 #
 # 合格の 1 行（installer 側の試験が書く・2 席の約束・この形だけ）:
-#   windows-gate: v2 exe=<BL_SETUP_EXE> sha256=<64 桁> shapes=ots:pass,admin:pass,firstedge:pass,dns:pass installer=<commit7> cli=<起動子の版> at=<UTC の ISO8601>
-#   試験の正本は yamatovision/bluelamp-installer の build/win/gate/gate.sh（4 形）と build/win/walkthrough.ps1
-#   （-Account ots|admin・-FirstEdge・-Net wsldns）。dns＝会社の網（Windows は名前を引けて WSL の中だけ引けない）で、
+#   windows-gate: v3 exe=<BL_SETUP_EXE> sha256=<64 桁> shapes=ots:pass,admin:pass,firstedge:pass,dns:pass,ai:pass installer=<commit7> cli=<起動子の版> at=<UTC の ISO8601>
+#   試験の正本は yamatovision/bluelamp-installer の build/win/gate/gate.sh（5 形）と build/win/walkthrough.ps1
+#   （-Account ots|admin・-FirstEdge・-Net wsldns・-Road ai）。ai＝会員がダブルクリックで撃つ既定の道（AI の頁・
+#   版の Windows の CLI・券で AI が答える。n=6720 から既定）。他の 4 形は /ROAD=classic を撃つ（n=6782）。dns＝会社の網（Windows は名前を引けて WSL の中だけ引けない）で、
 #   直して AI が答えるか、直しを試した後に DNS の 1 行で止まる（n=6460）。
-#   ⛔ v1（dns の無い 3 形の行）は受けない＝dns を撃っていない古い合格で GA にさせない。
+#   ⛔ v1（dns の無い 3 形の行）・v2（ai の無い 4 形の行）は受けない＝会員の既定の道を撃っていない古い合格で GA にさせない
+#   （v2 のまま BizBoost の Windows の CLI が置き場に無い版が GA になり、会員が止まった＝n=6771）。
 #
 # 合格は次の 4 つを全部満たすときだけ（fail-safe defaults＝1 つでも測れなければ落とす）:
-#   ① 行が本文にちょうど 1 本在る（0 本＝試験を撃っていない／2 本以上＝どれが今の版か決められない）・v2 の形
+#   ① 行が本文にちょうど 1 本在る（0 本＝試験を撃っていない／2 本以上＝どれが今の版か決められない）・v3 の形
 #   ② exe= が版の表（brand.sh の BL_SETUP_EXE）の名前と完全一致
 #   ③ sha256= が SHA256SUMS.txt の exe の行と同じ（16 進の大小文字は同じ値として扱う＝PowerShell の
 #      Get-FileHash は大文字・shasum は小文字）。違えば「別の exe で撃った合格」なので落とす
-#   ④ shapes= が ots・admin・firstedge・dns の 4 つちょうどで、4 つとも `pass`（小文字の pass だけ。PASS・fail・skip は落とす）
+#   ④ shapes= が ots・admin・firstedge・dns・ai の 5 つちょうどで、5 つとも `pass`（小文字の pass だけ。PASS・fail・skip は落とす）
 #   加えて installer=（7 桁以上の 16 進）・cli=（空でない）・at=（UTC の ISO8601・Z か +00:00）が在ること。
-#   v2 に無い鍵・同じ鍵の 2 度書きは落とす（形を広げるときは版を上げる）。
+#   v3 に無い鍵・同じ鍵の 2 度書きは落とす（形を広げるときは版を上げる）。
 #
 # I-O を書かない（コマンドを走らせず・ファイルを読まず）。見る環境変数は BL_SETUP_EXE だけ
 # （assert-release-assets.sh と同じ作法）。測る側は .github/workflows/promote-release.yml。
@@ -85,7 +87,7 @@ done
 IFS=$oldifs
 
 if [ "$n_gate" -eq 0 ]; then
-    echo "release の本文に windows-gate: の行が無い（installer の build/win の試験で ots・admin・firstedge・dns を撃ち、合格の行を書いてから昇格する）"
+    echo "release の本文に windows-gate: の行が無い（installer の build/win の試験で ots・admin・firstedge・dns・ai を撃ち、合格の行を書いてから昇格する）"
     exit 1
 fi
 if [ "$n_gate" -ne 1 ]; then
@@ -135,19 +137,19 @@ for tok in $rest; do
         cli) cli=$val ;;
         at) at=$val ;;
         *)
-            echo "windows-gate v2 に無い鍵: '${key}'（形を広げるなら版を上げる）"
+            echo "windows-gate v3 に無い鍵: '${key}'（形を広げるなら版を上げる）"
             exit 1
             ;;
     esac
 done
 IFS=$oldifs
 
-if [ "$v" = v1 ]; then
-    echo "windows-gate の版が v1（dns の形の無い古い行）: v2 の 4 形（ots・admin・firstedge・dns）で撃ち直す"
+if [ "$v" = v1 ] || [ "$v" = v2 ]; then
+    echo "windows-gate の版が ${v}（会員の既定の道 ai の形の無い古い行）: v3 の 5 形（ots・admin・firstedge・dns・ai）で撃ち直す"
     exit 1
 fi
-if [ "$v" != v2 ]; then
-    echo "windows-gate の版が v2 でない: '${v}'"
+if [ "$v" != v3 ]; then
+    echo "windows-gate の版が v3 でない: '${v}'"
     exit 1
 fi
 for k in exe sha256 shapes installer cli at; do
@@ -245,11 +247,12 @@ if [ "$(lower_hex "$sha")" != "$(lower_hex "$sums_exe")" ]; then
     exit 1
 fi
 
-# --- ④ ots・admin・firstedge・dns の 4 つちょうど・全部 pass ---------------
+# --- ④ ots・admin・firstedge・dns・ai の 5 つちょうど・全部 pass ----------
 s_ots=''
 s_admin=''
 s_first=''
 s_dns=''
+s_ai=''
 n_shape=0
 oldifs=$IFS
 IFS=','
@@ -269,29 +272,30 @@ for item in $shapes; do
         admin)     [ -z "$s_admin" ] || { echo "windows-gate の shapes= に admin が 2 度ある"; exit 1; }; s_admin=$res ;;
         firstedge) [ -z "$s_first" ] || { echo "windows-gate の shapes= に firstedge が 2 度ある"; exit 1; }; s_first=$res ;;
         dns)       [ -z "$s_dns" ]   || { echo "windows-gate の shapes= に dns が 2 度ある"; exit 1; }; s_dns=$res ;;
+        ai)        [ -z "$s_ai" ]    || { echo "windows-gate の shapes= に ai が 2 度ある"; exit 1; }; s_ai=$res ;;
         *)
-            echo "windows-gate の shapes= に v2 に無い形: '${name}'（ots・admin・firstedge・dns の 4 つちょうど）"
+            echo "windows-gate の shapes= に v3 に無い形: '${name}'（ots・admin・firstedge・dns・ai の 5 つちょうど）"
             exit 1
             ;;
     esac
 done
 IFS=$oldifs
-for pair in "ots:$s_ots" "admin:$s_admin" "firstedge:$s_first" "dns:$s_dns"; do
+for pair in "ots:$s_ots" "admin:$s_admin" "firstedge:$s_first" "dns:$s_dns" "ai:$s_ai"; do
     name=${pair%%:*}
     res=${pair#*:}
     if [ -z "$res" ]; then
-        echo "windows-gate の shapes= に ${name} が無い（ots・admin・firstedge・dns の 4 つとも撃つ）"
+        echo "windows-gate の shapes= に ${name} が無い（ots・admin・firstedge・dns・ai の 5 つとも撃つ）"
         exit 1
     fi
     if [ "$res" != pass ]; then
-        echo "windows-gate の ${name} が pass でない: '${res}'（合格の 4 つが揃うまで GA にしない）"
+        echo "windows-gate の ${name} が pass でない: '${res}'（合格の 5 つが揃うまで GA にしない）"
         exit 1
     fi
 done
-if [ "$n_shape" -ne 4 ]; then
-    echo "windows-gate の shapes= が 4 項でない（${n_shape} 項）"
+if [ "$n_shape" -ne 5 ]; then
+    echo "windows-gate の shapes= が 5 項でない（${n_shape} 項）"
     exit 1
 fi
 
-echo "windows-gate 合格: ${WANT_EXE} sha256=$(lower_hex "$sha") を ots・admin・firstedge・dns の 4 形で撃った（installer=${installer} cli=${cli} at=${at}）"
+echo "windows-gate 合格: ${WANT_EXE} sha256=$(lower_hex "$sha") を ots・admin・firstedge・dns・ai の 5 形で撃った（installer=${installer} cli=${cli} at=${at}）"
 exit 0
